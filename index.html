@@ -11,8 +11,8 @@
 <meta name="apple-mobile-web-app-title" content="Ziedane Mobile"/>
 <meta name="mobile-web-app-capable" content="yes"/>
 <link rel="manifest" href="manifest.json"/>
-<link rel="icon" type="image/png" sizes="64x64" href="icons/favicon-64.png"/>
-<link rel="apple-touch-icon" href="icons/apple-touch-icon.png"/>
+<link rel="icon" type="image/png" sizes="64x64" href="favicon-64.png"/>
+<link rel="apple-touch-icon" href="apple-touch-icon.png"/>
 <link rel="preconnect" href="https://fonts.googleapis.com"/>
 <link href="https://fonts.googleapis.com/css2?family=Tajawal:wght@400;500;700;800;900&family=JetBrains+Mono:wght@400;700&display=swap" rel="stylesheet"/>
 <style>
@@ -884,6 +884,88 @@ body:not([data-theme="day"]) .theme-knob{transform:translateX(0);}
 const FB = { apiKey:'AIzaSyDLgVGiu6HJJKlUCMqmrZnEGVGVIFHIVUQ', projectId:'ziedane-hr-61f34' };
 const FS_BASE = `https://firestore.googleapis.com/v1/projects/${FB.projectId}/databases/(default)/documents`;
 const APP_SECRET = 'ZHR_9k@mX#2qL!pT_secure_2025';
+
+// ══════════════════════════════════════════════════════════
+// 🔐 Firebase Authentication (REST) — تسجيل دخول حقيقي بدل كلمة السر المكتوبة في الكود
+// الموظف/المدير بيسجّل دخول بحسابه في Firebase، والتوكن بيتبعت مع كل طلب لـ Firestore،
+// وقواعد Firestore الجديدة بترفض أي طلب من غير توكن صالح.
+// ══════════════════════════════════════════════════════════
+const AUTH_EMAIL_DOMAIN  = 'ziedane.invalid';          // اسم المستخدم "hr" => hr@ziedane.invalid
+const AUTH_SESSION_KEY   = 'zh_auth_session';
+let _auth = null;                                      // {email, uid, idToken, refreshToken, exp}
+
+function authUsernameToEmail(input){
+  const s = String(input||'').trim();
+  if(s.includes('@')) return s.toLowerCase();          // لو كتب إيميل كامل نستخدمه زي ما هو
+  let local = s.toLowerCase().replace(/\s+/g,'.');
+  if(!/^[a-z0-9._+\-]+$/.test(local)){                 // أسماء عربية/رموز: صيغة ثابتة مشتقة من الاسم
+    local = 'u' + Array.from(new TextEncoder().encode(s.toLowerCase())).map(b=>b.toString(16).padStart(2,'0')).join('');
+  }
+  return `${local}@${AUTH_EMAIL_DOMAIN}`;
+}
+function authNotify(msg){
+  try{ if(typeof toast==='function') toast(msg,'error'); else if(typeof showToast==='function') showToast(msg,'err'); }catch(e){}
+}
+function _authPersist(){ try{ sessionStorage.setItem(AUTH_SESSION_KEY, JSON.stringify(_auth)); }catch(e){} }
+function authRestore(){                                // للموبايل والإدخال السريع (بيرجّعوا الجلسة بعد ريفريش)
+  try{ const s = JSON.parse(sessionStorage.getItem(AUTH_SESSION_KEY)||'null'); if(s && s.refreshToken) _auth = s; }catch(e){}
+  return !!_auth;
+}
+function authSignOut(){ _auth = null; try{ sessionStorage.removeItem(AUTH_SESSION_KEY); }catch(e){} }
+function authIsSignedIn(){ return !!_auth; }
+
+async function authSignIn(email, password){
+  const res = await fetch(`https://identitytoolkit.googleapis.com/v1/accounts:signInWithPassword?key=${FB.apiKey}`, {
+    method:'POST', headers:{'Content-Type':'application/json'},
+    body: JSON.stringify({ email, password, returnSecureToken:true })
+  });
+  const d = await res.json().catch(()=>({}));
+  if(!res.ok || !d.idToken){
+    const code = String(d?.error?.message || 'UNKNOWN').split(' ')[0];
+    const err = new Error(code); err.code = code; throw err;
+  }
+  _auth = { email: d.email || email, uid: d.localId, idToken: d.idToken, refreshToken: d.refreshToken,
+            exp: Date.now() + (parseInt(d.expiresIn,10)||3600)*1000 };
+  _authPersist();
+  return _auth;
+}
+async function authRefresh(){
+  if(!_auth || !_auth.refreshToken){ const e=new Error('NO_SESSION'); e.code='NO_SESSION'; throw e; }
+  const res = await fetch(`https://securetoken.googleapis.com/v1/token?key=${FB.apiKey}`, {
+    method:'POST', headers:{'Content-Type':'application/x-www-form-urlencoded'},
+    body: 'grant_type=refresh_token&refresh_token=' + encodeURIComponent(_auth.refreshToken)
+  });
+  const d = await res.json().catch(()=>({}));
+  if(!res.ok || !d.id_token){
+    authSignOut();
+    authNotify('انتهت جلسة الدخول — سجّل الدخول مرة تانية');
+    const e = new Error('SESSION_EXPIRED'); e.code = 'SESSION_EXPIRED'; throw e;
+  }
+  _auth = { ..._auth, idToken: d.id_token, refreshToken: d.refresh_token || _auth.refreshToken,
+            exp: Date.now() + (parseInt(d.expires_in,10)||3600)*1000 };
+  _authPersist();
+  return _auth;
+}
+async function authGetToken(){
+  if(!_auth) return null;
+  if(Date.now() > _auth.exp - 120000) await authRefresh();   // نجدّد قبل ما يخلص بدقيقتين
+  return _auth.idToken;
+}
+
+// fetch لطلبات Firestore: بيضيف توكن الدخول، ولو السيرفر رد 401 بيجدّد التوكن ويعيد المحاولة مرة
+async function fsFetch(url, opts = {}){
+  const headers = Object.assign({}, opts.headers || {});
+  let token = null;
+  try{ token = await authGetToken(); }catch(e){ token = null; }
+  if(token) headers['Authorization'] = 'Bearer ' + token;
+  let res = await fetch(url, { ...opts, headers });
+  if(res.status === 401 && _auth){
+    try{ await authRefresh(); headers['Authorization'] = 'Bearer ' + _auth.idToken; res = await fetch(url, { ...opts, headers }); }catch(e){}
+  }
+  if(res.status === 401 || res.status === 403) window._cloudDenied = true;
+  else if(res.ok) window._cloudDenied = false;
+  return res;
+}
 const USERS = [
   {username:'admin',   password:'77dee2d5f7e4e43e5e1b7e35b6c5e4f0a3b2c1d0e9f8a7b6c5d4e3f2a1b0c9d8', role:'admin',   name:'المدير'},
 ];
@@ -914,9 +996,9 @@ let _prMonth = null;
 // FIRESTORE HELPERS
 // ═══════════════════════════════════════════
 async function fsGet(col, doc){
-  const res = await fetch(`${FS_BASE}/${col}/${doc}?key=${FB.apiKey}`);
+  const res = await fsFetch(`${FS_BASE}/${col}/${doc}?key=${FB.apiKey}`);
   if(res.status===404) return null;
-  if(!res.ok) throw new Error('HTTP '+res.status);
+  if(!res.ok){ const e=new Error('HTTP '+res.status); e.status=res.status; throw e; }
   const d = await res.json();
   const tok = d.fields?._token?.stringValue;
   if(tok && tok !== APP_SECRET) throw new Error('Unauthorized');
@@ -929,11 +1011,11 @@ async function fsSet(col, doc, data){
     updated_at: { timestampValue: new Date().toISOString() },
     _token:     { stringValue: APP_SECRET }
   };
-  const res = await fetch(`${FS_BASE}/${col}/${doc}?key=${FB.apiKey}`, {
+  const res = await fsFetch(`${FS_BASE}/${col}/${doc}?key=${FB.apiKey}`, {
     method:'PATCH', headers:{'Content-Type':'application/json'},
     body: JSON.stringify({fields})
   });
-  if(!res.ok) throw new Error('HTTP '+res.status);
+  if(!res.ok){ const e=new Error('HTTP '+res.status); e.status=res.status; throw e; }
   return res.json();
 }
 
@@ -1096,18 +1178,34 @@ async function doLogin(){
   if(!user||!pass){ errEl.textContent='أدخل بيانات الدخول'; return; }
 
   btn.disabled=true; btn.textContent='جاري التحقق...';
+  const fail=(msg)=>{ errEl.textContent=msg; btn.disabled=false; btn.textContent='دخول →'; };
 
   try{
-    // 1. Load state first to get employees + runtimeUsers
+    // 1. تسجيل الدخول عبر Firebase Authentication
+    const email = authUsernameToEmail(user);
+    let fbOk = false;
+    try{ await authSignIn(email, pass); fbOk = true; }
+    catch(e){
+      if(e.code==='TOO_MANY_ATTEMPTS_TRY_LATER'){ fail('محاولات غلط كتير — استنى شوية وجرّب تاني'); return; }
+      if(e.code==='USER_DISABLED'){ fail('الحساب ده موقوف — كلّم المدير'); return; }
+      if(e instanceof TypeError) throw e;      // مفيش اتصال
+      // أي خطأ تاني (الحساب لسه مش متفعّل في Firebase / الباسورد غلط) → نكمل للتحقق القديم (وضع انتقالي)
+    }
+
+    // 2. قائمة المستخدمين + الموظفين
     const [metaRes, empsRes] = await Promise.allSettled([
       fsGet('zh_data','meta'),
       fsGet('zh_data','employees'),
     ]);
+    const deniedReason = [metaRes,empsRes].find(r=>r.status==='rejected' && (r.reason?.status===401||r.reason?.status===403));
+    if(fbOk && deniedReason){
+      authSignOut();
+      fail('الحساب ده مش مصرّح له بالوصول لبيانات النظام — كلّم المدير');
+      return;
+    }
     const meta  = metaRes.value  || {};
     const emps  = empsRes.value  || [];
     // 🔧 توحيد أسماء الحقول: النظام الرئيسي بيحفظ الحسابات بحقول (user/pass)
-    // بينما تطبيق الموبايل كان بيدوّر على (username/password) فقط — ده كان يمنع
-    // أي حساب أدمن حقيقي (حتى admin الافتراضي) من الدخول للموبايل خالص.
     const rUsersRaw = meta?.runtimeUsers || USERS;
     const rUsers = rUsersRaw.map(u => ({
       ...u,
@@ -1115,33 +1213,34 @@ async function doLogin(){
       password: u.password || u.pass,
     }));
 
-    const hashedInput = await hashPassword(pass);
-
-    // 2. Check runtimeUsers (HR/admin accounts) — الحساب الوحيد المسموح له بدخول تطبيق الإدارة
-    let found = rUsers.find(u=>u.username&&u.username.toLowerCase()===user.toLowerCase()&&(u.password===hashedInput||u.password===pass));
-    let foundRole = found?.role || null;
-    let foundName = found?.name || found?.username || null;
-
-    // 🔒 ملاحظة أمنية: تطبيق الموبايل ده مخصص لحسابات الإدارة (admin/hr/finance) فقط.
-    // بيانات دخول بوابة الموظف الذاتية (empUser/empPass) ما بتُقبلش هنا نهائياً ومش بتُمنح أي صلاحية —
-    // ده عشان نمنع أي موظف عادي من الوصول لبيانات كل الموظفين (رواتب، سلف، حضور) عن طريق
-    // استخدام بيانات دخوله الذاتية في تطبيق الإدارة. الموظف المفروض يستخدم بوابة الموظف المخصصة له.
-    if(!found){
-      const userTrim = user.trim();
-      const emp = emps.find(e=>
-        e.empUser && e.empUser.trim().toLowerCase() === userTrim.toLowerCase()
-      );
-      if(emp){
-        errEl.textContent='هذا الحساب مخصص لبوابة الموظف — يرجى استخدام رابط بوابة الموظف بدلاً من تطبيق الإدارة';
-        btn.disabled=false; btn.textContent='دخول →';
+    let found = null;
+    if(fbOk){
+      // الدخول اتأكد من Firebase — هنا بس بنجيب الدور والاسم
+      found = rUsers.find(u=> (u.username && u.username.toLowerCase()===user.toLowerCase())
+                           || authUsernameToEmail(u.username||'')===email
+                           || (u.email && String(u.email).toLowerCase()===email));
+      if(!found){
+        authSignOut();
+        fail('الحساب موجود في Firebase بس مش مضاف في صفحة المستخدمين — كلّم المدير');
         return;
       }
-    }
+    } else {
+      const hashedInput = await hashPassword(pass);
+      // 2. Check runtimeUsers (HR/admin accounts) — الحساب الوحيد المسموح له بدخول تطبيق الإدارة
+      found = rUsers.find(u=>u.username&&u.username.toLowerCase()===user.toLowerCase()&&(u.password===hashedInput||u.password===pass));
 
-    if(!found){
-      errEl.textContent='اسم المستخدم أو كلمة المرور غير صحيحة';
-      btn.disabled=false; btn.textContent='دخول →';
-      return;
+      // 🔒 تطبيق الموبايل ده مخصص لحسابات الإدارة (admin/hr/finance) فقط.
+      // بيانات دخول بوابة الموظف (empUser/empPass) ما بتُقبلش هنا نهائياً.
+      if(!found){
+        const emp = emps.find(e=> e.empUser && e.empUser.trim().toLowerCase() === user.trim().toLowerCase());
+        if(emp){ fail('هذا الحساب مخصص لبوابة الموظف — يرجى استخدام رابط بوابة الموظف بدلاً من تطبيق الإدارة'); return; }
+      }
+      if(!found){ fail('اسم المستخدم أو كلمة المرور غير صحيحة'); return; }
+
+      // وضع انتقالي: لو قواعد الحماية الجديدة شغّالة والحساب لسه مش متفعّل في Firebase، مينفعش ندخل
+      const denied = [metaRes,empsRes].some(r=>r.status==='rejected' && (r.reason?.status===401||r.reason?.status===403));
+      if(denied){ fail('حسابك لسه مش متفعّل في نظام الحماية الجديد — اطلب من المدير ينشئه في Firebase'); return; }
+      setTimeout(()=>{ try{ showToast('⚠️ دخلت بالوضع الانتقالي (من غير Firebase Auth) — اطلب تفعيل حسابك','err'); }catch(ex){} },1500);
     }
 
     currentUser = found;
@@ -1160,6 +1259,7 @@ async function doLogin(){
 function doLogout(){
   if(!confirm('تأكيد تسجيل الخروج؟')) return;
   sessionStorage.removeItem('mob_user');
+  authSignOut();
   currentUser=null;
   document.getElementById('app-shell').style.display='none';
   document.getElementById('login-screen').classList.remove('hidden');
@@ -2287,18 +2387,21 @@ function closeSheet(){
 // ═══════════════════════════════════════════
 document.addEventListener('DOMContentLoaded', async ()=>{
   // Try restore session
+  authRestore();
   const saved=sessionStorage.getItem('mob_user');
   if(saved){
     try{
       currentUser=JSON.parse(saved);
       const ok=await loadState();
-      if(ok && currentUser){
+      if(ok && currentUser && !window._cloudDenied){
         document.getElementById('login-screen').classList.add('hidden');
         document.getElementById('app-shell').style.display='flex';
         initApp();
         return;
       }
     }catch(e){}
+    // الجلسة مش صالحة (انتهت، أو الحساب مش متفعّل في نظام الحماية) → نرجع لشاشة الدخول
+    authSignOut(); sessionStorage.removeItem('mob_user'); currentUser=null;
   }
   // No session
 });
